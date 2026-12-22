@@ -13,13 +13,11 @@
 //! ```
 //!
 //! The `cap_32k` variant profiles `command_trie` only with a dense corpus
-//! of ~32,000 realistic command-name-style keys — close to the documented
-//! cap (~32,767 entries, see `CommandTrieBuilder::build`).
+//! of ~32,000 command-style keys with substantial prefix sharing.
 //!
-//! Each variant builds the same 65-entry git-style command corpus and prints
-//! `dhat::HeapStats` snapshots taken (1) just before build, and (2) just
-//! after build (but before any structure is dropped), so the delta reflects
-//! the cost of the populated data structure itself.
+//! The other variants build the same 64-entry git-style command corpus.
+//! Each build gets a fresh profiler so its peak excludes earlier builds
+//! and preparation of the input corpus, even when running `all`.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -106,9 +104,8 @@ fn corpus() -> Vec<(&'static str, u64)> {
 }
 
 /// Build a corpus of ~32,000 realistic command-name-style keys
-/// (think `print -rl -- ${(k)commands}` on a busy `$PATH`) — close to the
-/// documented `~32,767` entry cap. Uses the same prefix/stem/bucket
-/// generator as the `insert_32k_entries_no_panic` unit test.
+/// (think `print -rl -- ${(k)commands}` on a busy `$PATH`). Uses the same
+/// prefix/stem/bucket generator as the `insert_32k_entries_no_panic` unit test.
 fn corpus_cap_32k() -> Vec<(String, u32)> {
     const PREFIXES: &[&str] = &[
         "git-",
@@ -175,27 +172,25 @@ fn payload_bytes(items: &[(&'static str, u64)]) -> usize {
     items.iter().map(|(k, _)| k.len()).sum::<usize>() + items.len() * std::mem::size_of::<u64>()
 }
 
-/// Run a build closure inside a dhat profiling region and report the heap
-/// delta attributable to it.
+/// Run a build closure inside its own dhat profiling region.
 fn measure<T, F: FnOnce() -> T>(label: &str, build: F) -> T {
-    let before = dhat::HeapStats::get();
+    let profiler = dhat::Profiler::builder().testing().build();
     let value = build();
-    let after = dhat::HeapStats::get();
-
-    let curr_delta = after.curr_bytes as i64 - before.curr_bytes as i64;
-    let blocks_delta = after.curr_blocks as i64 - before.curr_blocks as i64;
-    let total_bytes = after.total_bytes - before.total_bytes;
-    let total_blocks = after.total_blocks - before.total_blocks;
+    let stats = dhat::HeapStats::get();
+    drop(profiler);
 
     println!("{label}");
-    println!("  live after build : {curr_delta:>8} bytes in {blocks_delta:>5} blocks (resident)");
     println!(
-        "  total during build: {total_bytes:>8} bytes in {total_blocks:>5} blocks (incl. transient)"
+        "  live after build : {:>8} bytes in {:>5} blocks (resident)",
+        stats.curr_bytes, stats.curr_blocks
+    );
+    println!(
+        "  total during build: {:>8} bytes in {:>5} blocks (incl. transient)",
+        stats.total_bytes, stats.total_blocks
     );
     println!(
         "  max during build  : {:>8} bytes in {:>5} blocks (peak)",
-        after.max_bytes.saturating_sub(before.curr_bytes),
-        after.max_blocks.saturating_sub(before.curr_blocks),
+        stats.max_bytes, stats.max_blocks
     );
     println!();
     value
@@ -264,8 +259,6 @@ fn run_btreemap(items: &[(&'static str, u64)]) {
 }
 
 fn main() {
-    let _profiler = dhat::Profiler::builder().testing().build();
-
     let items = corpus();
     let which = env::args().nth(1).unwrap_or_else(|| "all".into());
 

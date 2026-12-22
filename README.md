@@ -5,11 +5,11 @@ matching. Designed for the build-once / query-many lifecycle of a line
 editor or REPL dispatcher.
 
 - No dependencies. `#![no_std]` (depends only on `alloc`). `Send + Sync`.
-- Frozen trie lives in four contiguous heap allocations (nodes, label
+- Frozen trie uses at most four heap allocations for its structure (nodes, label
   bytes, child-id lists, and a parallel one-byte-per-edge index for the
   lookup hot path) for cache-friendly traversal.
-- `u16`-indexed slabs cap the trie at ~32,767 entries — plenty for any
-  realistic CLI — in exchange for a tighter memory layout.
+- Compact `u16` indices support up to 65,535 nodes and 65,535 bytes of
+  edge labels after prefix sharing.
 - Lookups are non-allocating; only methods that materialize keys allocate.
 - Arbitrary UTF-8 keys: any `&str` is accepted; radix splits are
   char-aligned so labels are always valid UTF-8 (no normalization, no
@@ -56,6 +56,44 @@ assert_eq!(trie.completion_prefix("comm").as_deref(), Some("comm"));
 assert_eq!(trie.count_completions("comm"), 2);
 ```
 
+## Command set limits
+
+For a fixed set of REPL commands, call [`CommandTrieBuilder::build`] once
+at startup. If commands come from configuration or plugins, use
+[`CommandTrieBuilder::try_build`] to handle a size error instead of panicking:
+
+```rust
+use command_trie::{BuildError, CommandTrie, CommandTrieBuilder};
+
+fn load_commands(names: &[&str]) -> Result<CommandTrie<usize>, BuildError> {
+    let mut builder = CommandTrieBuilder::new();
+    for (index, name) in names.iter().enumerate() {
+        builder.insert(name, index);
+    }
+    builder.try_build()
+}
+
+let trie = load_commands(&["git", "git status"]).unwrap();
+assert_eq!(trie.get("git status"), Some(&1));
+```
+
+The two limits are independent. Entry count alone cannot tell you whether
+a set fits:
+
+- [`BuildError::TooManyNodes`]: more than 65,535 nodes, including the root
+  and branch points. Each non-root node has one incoming edge.
+- [`BuildError::TooManyLabelBytes`]: more than 65,535 UTF-8 bytes across
+  all edge labels. Shared prefixes count once: `git` and `git status` use
+  10 bytes together, not 13.
+
+**Depth matters separately.** A long command can occupy a single edge,
+but `a`, `aa`, `aaa`, and so on create a node at every step. Builder
+operations (including freezing and dropping), subtree counts and callback
+traversals use stack space proportional to the depth they visit. Very deep
+chains can overflow the stack and abort the process even when both storage
+limits are met. `try_build()` checks storage only. Keep generated command
+sets shallow, especially on small embedded stacks.
+
 ## Fish-style TAB handling
 
 `subtrie` returns a view over every entry sharing a prefix and tells the
@@ -83,10 +121,8 @@ byte-lexicographic (which equals code-point order for valid UTF-8).
 
 The crate is deliberately byte-oriented beyond that: there is **no**
 Unicode normalization (`café` and `cafe\u{0301}` are different keys),
-**no** case folding, and **no** grapheme-cluster awareness. Size and
-length limits — the `u16`-indexed offsets and the `~32,767` entry cap —
-are measured in bytes, not chars, so multi-byte keys consume more of the
-budget than ASCII ones.
+**no** case folding, and **no** grapheme-cluster awareness. Multi-byte
+characters consume more of the label budget than ASCII characters.
 
 The empty key `""` is legal; it associates a value with the trie root
 and behaves like any other entry under iteration and longest-prefix match.
@@ -100,6 +136,7 @@ Build phase — [`CommandTrieBuilder<T>`]:
 - `get` / `contains` / `len` / `is_empty` / `clear`
 - `FromIterator<(K, T)>` and `Extend<(K, T)>` for `K: AsRef<str>`
 - `build() -> CommandTrie<T>`
+- `try_build() -> Result<CommandTrie<T>, BuildError>`
 
 Query phase — [`CommandTrie<T>`]:
 
@@ -116,24 +153,34 @@ Query phase — [`CommandTrie<T>`]:
 `SubTrie<'_, T>` adds `common_prefix`, `extension`, `is_unique`, `value`,
 `unique_value`, `len`, `iter`, `for_each`.
 
+`trie.iter()` starts in constant time and visits siblings lazily.
+`trie.count_completions("")` uses the stored entry count. Counting a
+non-empty prefix or constructing an exact-size subtrie iterator walks the
+matching subtree. For a single pass without that count or a `String` per
+match, use `for_each_completion`.
+
 See [`examples/tab_completion.rs`](https://github.com/ogital-net/command-trie/blob/main/examples/tab_completion.rs)
 and [`examples/command_dispatch.rs`](https://github.com/ogital-net/command-trie/blob/main/examples/command_dispatch.rs).
 
 ## Performance vs `radix_trie`
 
 Measured on a 64-entry git-style command corpus (Apple Silicon, release,
-criterion 0.8). Full numbers in
+Criterion 0.5.1, 50 samples with one second each for warm-up and measurement).
+Benchmark source:
 [`benches/comparison.rs`](https://github.com/ogital-net/command-trie/blob/main/benches/comparison.rs).
 
 Lookups and prefix queries are several times faster than `radix_trie`:
 
 | operation                          | command-trie | `radix_trie` |
 |------------------------------------|-------------:|-------------:|
-| `get` (short hit, `"rm"`)          |     12.5 ns  |     35.9 ns  |
-| `get` (long hit, `"verify-commit"`)|     18.9 ns  |     74.2 ns  |
-| `get` (miss)                       |      3.6 ns  |     29.8 ns  |
-| `count_completions("co")`          |     21.6 ns  |    158.4 ns  |
-| `count_completions("r")`           |     30.3 ns  |    424.3 ns  |
+| `get` (short hit, `"rm"`)          |      6.0 ns  |     24.1 ns  |
+| `get` (long hit, `"verify-commit"`)|      8.4 ns  |     49.5 ns  |
+| `get` (miss)                       |      2.3 ns  |     19.7 ns  |
+| `count_completions("co")`          |     10.6 ns  |    113.2 ns  |
+| `count_completions("r")`           |     21.9 ns  |    329.8 ns  |
+
+For lookup and first-result latency on wide Unicode branches, run
+`cargo bench --bench lookup -- wide_unicode`.
 
 Heap footprint (measured with `dhat`, see
 [`examples/alloc_profile.rs`](https://github.com/ogital-net/command-trie/blob/main/examples/alloc_profile.rs)):
@@ -161,12 +208,6 @@ If you need a general-purpose mutable trie, prefer `radix_trie`.
 This crate is intentionally read-mostly. The frozen trie exposes no
 mutation surface; the builder exposes only `insert` / `remove` / `clear`.
 There is no `iter_mut` / `get_mut` / `keys` / `values`.
-
-The frozen trie's internal offsets are `u16`, which caps the trie at
-roughly **32,767 entries** (worst case: `2N + 1` nodes per `N` entries,
-bounded by `u16::MAX = 65,535`). `CommandTrieBuilder::build` panics if a
-larger trie is constructed. This is well above the size of any plausible
-command set and buys a noticeably tighter memory layout.
 
 ## License
 

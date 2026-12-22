@@ -122,6 +122,25 @@ fn bench_get(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_wide_unicode(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("wide_unicode");
+    for width in [16, 256, 4096] {
+        let mut builder = CommandTrieBuilder::new();
+        for code in 0x5000..0x5000 + width {
+            builder.insert(&char::from_u32(code).unwrap().to_string(), code);
+        }
+        let trie = builder.build();
+        let last = char::from_u32(0x5000 + width - 1).unwrap().to_string();
+        group.bench_function(BenchmarkId::new("get_last", width), |bench| {
+            bench.iter(|| black_box(trie.get(black_box(last.as_str()))));
+        });
+        group.bench_function(BenchmarkId::new("iter_first", width), |bench| {
+            bench.iter(|| black_box(black_box(&trie).iter().next()));
+        });
+    }
+    group.finish();
+}
+
 fn bench_longest_prefix_match(c: &mut Criterion) {
     let trie = build_trie();
     let mut group = c.benchmark_group("longest_prefix_match");
@@ -188,6 +207,7 @@ criterion_group!(
     benches,
     bench_build,
     bench_get,
+    bench_wide_unicode,
     bench_longest_prefix_match,
     bench_completion,
     bench_for_each

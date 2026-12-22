@@ -45,33 +45,49 @@ unsafe fn utf8_string_unchecked(bytes: Vec<u8>) -> String {
     unsafe { String::from_utf8_unchecked(bytes) }
 }
 
-/// Byte length of the UTF-8 character whose leading byte is `b`. For valid
-/// UTF-8 leading bytes the result is 1..=4. For continuation bytes (`0b10xxxxxx`)
-/// or otherwise-invalid leading bytes the result is 1, which causes lookup to
-/// fall through without panicking — invalid bytes can't be in any stored key.
+/// First character of a non-empty, char-aligned UTF-8 slice, in byte order.
 #[inline]
-fn utf8_char_len(b: u8) -> usize {
-    // ASCII or continuation byte: 1 (continuation is invalid as a leader,
-    // but returning 1 makes the lookup fall through without panicking).
-    if b < 0xC0 {
-        1
-    } else if b < 0xE0 {
-        2
-    } else if b < 0xF0 {
-        3
-    } else {
-        4
-    }
+fn leading_char(bytes: &[u8]) -> &[u8] {
+    let len = match bytes[0] {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    };
+    &bytes[..len]
 }
 
 // ============================================================
 // Builder
 // ============================================================
 
+/// A command set does not fit the compact representation used by [`CommandTrie`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum BuildError {
+    /// More than 65,535 nodes, including the root and internal branch points.
+    TooManyNodes,
+    /// More than 65,535 bytes of edge labels after prefix sharing.
+    TooManyLabelBytes,
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::TooManyNodes => "trie exceeds 65,535 nodes including the root",
+            Self::TooManyLabelBytes => "trie exceeds 65,535 bytes of edge labels",
+        })
+    }
+}
+
 /// Mutable trie used during the build phase.
 ///
-/// Call [`Self::build`] to produce a frozen [`CommandTrie`] when you are
-/// done inserting.
+/// Call [`Self::build`] for a known, bounded command set or [`Self::try_build`]
+/// to handle a size error when loading commands dynamically.
+///
+/// Builder operations, including freezing and dropping, can use stack space
+/// proportional to the number of nested prefixes. Avoid deeply nested chains
+/// such as `a`, `aa`, `aaa`, ... on small stacks.
 #[derive(Clone)]
 pub struct CommandTrieBuilder<T> {
     root: BuilderNode<T>,
@@ -83,7 +99,7 @@ struct BuilderNode<T> {
     /// Bytes consumed by the edge from this node's parent. Empty only for the root.
     label: Box<[u8]>,
     value: Option<T>,
-    /// Children, kept sorted by `label[0]`. First bytes are unique among siblings.
+    /// Children sorted by distinct leading characters, which may share a first byte.
     children: Vec<BuilderNode<T>>,
 }
 
@@ -171,19 +187,25 @@ impl<T> CommandTrieBuilder<T> {
 
     /// Freeze the builder into a compact, read-only [`CommandTrie`].
     ///
-    /// Performs one DFS over the builder trie and writes the result into
-    /// four contiguous slabs (`nodes`, `labels`, `children`,
-    /// `child_first_bytes`). After this call the frozen trie has exactly
-    /// four heap allocations regardless of trie size.
+    /// This is the convenient form of [`Self::try_build`] for a fixed command set.
     ///
     /// # Panics
-    /// If the trie's total node count, total label bytes, or total edge
-    /// count would exceed [`u16::MAX`] (65,535). The frozen representation
-    /// stores every offset and node id as a `u16` to halve the structural
-    /// slabs. The worst case for `N` inserted entries is `2N + 1` nodes,
-    /// so this caps the trie at roughly **32,767 entries** — enough for
-    /// any realistic command set.
+    /// Panics if the trie exceeds 65,535 nodes or 65,535 total edge-label bytes.
+    #[track_caller]
     pub fn build(self) -> CommandTrie<T> {
+        self.try_build()
+            .expect("command-trie size exceeds u16::MAX")
+    }
+
+    /// Freeze the builder in one depth-first traversal into four boxed slices.
+    ///
+    /// # Errors
+    /// Returns [`BuildError::TooManyNodes`] if the trie needs more than 65,535
+    /// nodes (including the root), or [`BuildError::TooManyLabelBytes`] if the
+    /// labels together exceed 65,535 UTF-8 bytes. Shared prefixes count once.
+    /// Entry count alone does not determine whether a command set fits.
+    /// These checks cover the storage limits, not recursion depth.
+    pub fn try_build(self) -> Result<CommandTrie<T>, BuildError> {
         let len = self.len;
         let mut nodes: Vec<FrozenNode<T>> = Vec::new();
         let mut labels: Vec<u8> = Vec::new();
@@ -195,72 +217,54 @@ impl<T> CommandTrieBuilder<T> {
             &mut labels,
             &mut children,
             &mut child_first_bytes,
-        );
-        CommandTrie {
+        )?;
+        Ok(CommandTrie {
             nodes: nodes.into_boxed_slice(),
             labels: labels.into_boxed_slice(),
             children: children.into_boxed_slice(),
             child_first_bytes: child_first_bytes.into_boxed_slice(),
             len,
-        }
+        })
     }
 }
 
 /// Pre-order DFS: visit a node, emit its `FrozenNode` slot, reserve a
 /// contiguous range of child-id slots, then recurse and fill those slots.
+/// Each reserved edge accounts for one non-root node, so bounding the
+/// number of edges plus one also bounds every node ID.
 fn build_visit<T>(
     node: BuilderNode<T>,
     nodes: &mut Vec<FrozenNode<T>>,
     labels: &mut Vec<u8>,
     children: &mut Vec<NodeId>,
     child_first_bytes: &mut Vec<u8>,
-) -> NodeId {
-    let id = u16_or_panic(nodes.len());
-    let label_start = u16_or_panic(labels.len());
-    let label_len = u16_or_panic(node.label.len());
-    labels.extend_from_slice(&node.label);
+) -> Result<NodeId, BuildError> {
+    let children_start = children.len();
+    let children_end = children_start + node.children.len();
+    if children_end >= usize::from(u16::MAX) {
+        return Err(BuildError::TooManyNodes);
+    }
+    if node.label.len() > usize::from(u16::MAX) - labels.len() {
+        return Err(BuildError::TooManyLabelBytes);
+    }
 
+    let id = nodes.len() as NodeId;
     nodes.push(FrozenNode {
-        label_start,
-        label_len,
-        children_start: 0,
-        children_len: 0,
+        label_start: labels.len() as u16,
+        label_len: node.label.len() as u16,
+        children_start: children_start as u16,
+        children_len: node.children.len() as u16,
         value: node.value,
     });
-
-    // Reserve a contiguous run of child-id slots BEFORE recursing, so all of
-    // this node's children end up adjacent in `children` regardless of how
-    // many descendants each child contributes.
-    let n_children = u16_or_panic(node.children.len());
-    let children_start = u16_or_panic(children.len());
-    for _ in 0..n_children {
-        children.push(0);
-        child_first_bytes.push(0);
+    labels.extend_from_slice(&node.label);
+    children.resize(children_end, 0);
+    child_first_bytes.resize(children_end, 0);
+    for (index, child) in node.children.into_iter().enumerate() {
+        let slot = children_start + index;
+        child_first_bytes[slot] = child.label[0];
+        children[slot] = build_visit(child, nodes, labels, children, child_first_bytes)?;
     }
-    for (i, child) in node.children.into_iter().enumerate() {
-        // Capture the child's first byte BEFORE recursing, since `child` is
-        // about to be moved into `build_visit`. Non-root children always have
-        // a non-empty label.
-        let first = child.label[0];
-        let slot = children_start as usize + i;
-        let child_id = build_visit(child, nodes, labels, children, child_first_bytes);
-        children[slot] = child_id;
-        child_first_bytes[slot] = first;
-    }
-
-    let n = &mut nodes[id as usize];
-    n.children_start = children_start;
-    n.children_len = n_children;
-    id
-}
-
-/// Convert a `usize` index/length to `u16`, panicking with a clear message
-/// if the documented size cap (see [`FrozenNode`]) is exceeded. Used during
-/// `build` to turn what would otherwise be silent `as u16` truncation into
-/// an explicit failure.
-#[inline]
-fn u16_or_panic(n: usize) -> u16 {
-    u16::try_from(n).expect("command-trie size exceeds u16::MAX (see FrozenNode docs)")
+    Ok(id)
 }
 
 impl<T> BuilderNode<T> {
@@ -277,10 +281,7 @@ impl<T> BuilderNode<T> {
     /// Binary search for the child whose label starts with the same UTF-8 char
     /// as `rem`, returning the index or where it would be inserted.
     ///
-    /// Children are sorted by their first char's UTF-8 bytes; this is identical
-    /// to first-byte order for valid UTF-8, so the comparison only needs to
-    /// look at each child's leading-char bytes (1..=4 bytes) against the
-    /// needle's leading-char bytes.
+    /// Sorting by the first character also keeps first bytes in nondecreasing order.
     ///
     /// ASCII fast path: when the needle's first byte is `< 0x80` it *is* the
     /// whole leading char, and an ASCII first byte is unique among siblings
@@ -293,12 +294,9 @@ impl<T> BuilderNode<T> {
         if first < 0x80 {
             return self.children.binary_search_by_key(&first, |c| c.label[0]);
         }
-        let needle_len = utf8_char_len(first).min(rem.len());
-        let needle = &rem[..needle_len];
-        self.children.binary_search_by(|c| {
-            let cn = utf8_char_len(c.label[0]).min(c.label.len());
-            c.label[..cn].cmp(needle)
-        })
+        let needle = leading_char(rem);
+        self.children
+            .binary_search_by(|child| leading_char(&child.label).cmp(needle))
     }
 
     fn insert(&mut self, rem: &[u8], value: T) -> Option<T> {
@@ -342,11 +340,6 @@ impl<T> BuilderNode<T> {
                         value: Some(value),
                         children: Vec::new(),
                     };
-                    // Sort by first byte (equivalent to first-char lex order for
-                    // valid UTF-8). The two leading chars differ (otherwise `lcp`
-                    // would have extended `common`), so first bytes differ unless
-                    // the chars share a leading UTF-8 byte — in which case the
-                    // tie is broken by the next byte.
                     child.children = if existing.label[..].cmp(&new_node.label[..])
                         == core::cmp::Ordering::Less
                     {
@@ -467,7 +460,7 @@ pub struct CommandTrie<T> {
     /// All edge labels concatenated; sliced by `(label_start, label_len)`.
     labels: Box<[u8]>,
     /// All child-id lists concatenated; each node's children live in a
-    /// contiguous run sorted by the first byte of their label.
+    /// contiguous run sorted by the first character of their label.
     children: Box<[NodeId]>,
     /// Parallel to `children`: the first byte of each child's label.
     /// Lets `find_child` binary-search a tight `&[u8]` slice instead of
@@ -478,12 +471,6 @@ pub struct CommandTrie<T> {
 
 #[derive(Clone)]
 struct FrozenNode<T> {
-    // All four offsets/lengths are `u16`; the builder consequently rejects
-    // any trie whose total node count, total label bytes, or total edge
-    // count would exceed `u16::MAX` (65,535). The worst-case node count
-    // for `N` inserted entries is `2N + 1`, so this caps the trie at
-    // roughly **32,767 entries** — enough for any realistic command set.
-    //
     // Storing the `start + len` pair (rather than just the end and
     // deriving start from the previous node) keeps `label_of` and
     // `children_of` to a single `FrozenNode` load per access, which
@@ -509,9 +496,9 @@ impl<T> CommandTrie<T> {
     //     as `nodes.len()` at the moment of the matching `nodes.push`, so
     //     it is always `< nodes.len()` in the finished trie.
     //   * `(label_start, label_len)` and `(children_start, children_len)`
-    //     for each node describe ranges that `build_visit` pushed into
-    //     `labels` / `children` / `child_first_bytes` *before* writing the
-    //     node's fields. They are always in-bounds.
+    //     describe ranges that `build_visit` checked before narrowing to
+    //     u16 and filled in `labels` / `children` / `child_first_bytes`
+    //     before returning a successful build. They are always in-bounds.
     //   * `child_first_bytes.len() == children.len()` by construction.
     //
     // External index-typed APIs (e.g. `descend_to_node`'s key bytes) are
@@ -564,32 +551,24 @@ impl<T> CommandTrie<T> {
     /// is always true when called with a slice of a `&str`. The fast path is
     /// pure ASCII: the leading byte is `< 0x80`, unique among siblings, and
     /// binary search on `child_first_bytes` returns the match directly with
-    /// no further work — equivalent to the pre-UTF-8 implementation. For
-    /// multi-byte chars two siblings can share a leading byte (e.g.
-    /// `'é'`=`C3 A9` and `'ê'`=`C3 AA`), so on a hit we widen to the
-    /// equal-byte run and check the full leading char against each candidate.
+    /// no further work. Many multi-byte characters can share a leading byte,
+    /// so those queries binary-search the full leading characters instead.
     #[inline]
     fn find_child(&self, parent: NodeId, rem: &[u8]) -> Option<NodeId> {
+        let first = rem[0];
+        if first >= 0x80 {
+            return self.find_child_multibyte(parent, rem);
+        }
         // SAFETY: see the SAFETY NOTE at the top of this impl.
         unsafe {
             let n = self.nodes.get_unchecked(parent as usize);
             let start = n.children_start as usize;
             let end = start + n.children_len as usize;
-            let first = *rem.get_unchecked(0);
             let slab = self.child_first_bytes.get_unchecked(start..end);
             // Binary-search the dense first-byte slab — typically one cache
             // line — instead of dereferencing `nodes` then `labels` per probe.
             let idx = slab.binary_search(&first).ok()?;
-            // Hot path: ASCII first byte is unique among siblings (char-aligned
-            // splits guarantee siblings have distinct leading chars, and an
-            // ASCII byte cannot share its slot with any other char's leading
-            // byte). No UTF-8 work needed.
-            if first < 0x80 {
-                return Some(*self.children.get_unchecked(start + idx));
-            }
-            // Cold path: multi-byte char. Disambiguate against the equal-byte
-            // run by comparing the full leading-char bytes.
-            self.find_child_multibyte(start, slab, idx, first, rem)
+            Some(*self.children.get_unchecked(start + idx))
         }
     }
 
@@ -597,42 +576,13 @@ impl<T> CommandTrie<T> {
     /// ASCII fast path in `find_child` stays small enough to inline cleanly.
     #[cold]
     #[inline(never)]
-    fn find_child_multibyte(
-        &self,
-        start: usize,
-        slab: &[u8],
-        idx: usize,
-        first: u8,
-        rem: &[u8],
-    ) -> Option<NodeId> {
-        let clen = utf8_char_len(first);
-        // `rem` is always a suffix of a valid `&str` cut at an edge-label
-        // boundary, which is itself char-aligned. A leader byte at `rem[0]`
-        // therefore implies `rem.len() >= clen`. We assert this in debug
-        // builds; the SAFETY block below relies on it.
-        debug_assert!(rem.len() >= clen);
-        // SAFETY: see the SAFETY NOTE at the top of this impl; the debug
-        // assertion above and the loop guards make each unchecked index
-        // in-bounds.
-        unsafe {
-            let needle = rem.get_unchecked(..clen);
-            // Walk the (usually length-1, rarely up to 4) run of siblings
-            // sharing this leading byte, comparing full leading-char bytes.
-            let mut lo = idx;
-            while lo > 0 && *slab.get_unchecked(lo - 1) == first {
-                lo -= 1;
-            }
-            let mut i = lo;
-            while i < slab.len() && *slab.get_unchecked(i) == first {
-                let child = *self.children.get_unchecked(start + i);
-                let lbl = self.label_of(child);
-                if lbl.len() >= clen && lbl.get_unchecked(..clen) == needle {
-                    return Some(child);
-                }
-                i += 1;
-            }
-            None
-        }
+    fn find_child_multibyte(&self, parent: NodeId, rem: &[u8]) -> Option<NodeId> {
+        let needle = leading_char(rem);
+        let children = self.children_of(parent);
+        let index = children
+            .binary_search_by(|&child| leading_char(self.label_of(child)).cmp(needle))
+            .ok()?;
+        Some(children[index])
     }
 
     /// Exact lookup.
@@ -696,64 +646,24 @@ impl<T> CommandTrie<T> {
     /// Returns true if any stored key starts with `prefix`.
     #[must_use]
     pub fn contains_prefix(&self, prefix: &str) -> bool {
-        match self.descend_to_node(prefix.as_bytes()) {
-            Some(node) => self.value_of(node).is_some() || !self.children_of(node).is_empty(),
-            None => false,
-        }
+        self.descend_to_node(prefix.as_bytes()).is_some()
     }
 
-    /// Walks down the trie consuming `prefix` and returns the node it lands
-    /// on (which may be one whose edge label extends past `prefix`). Allocates
-    /// nothing. Used by the hot "does anything match?" / "how many match?"
-    /// paths that don't care about reconstructing the prefix string.
-    fn descend_to_node(&self, mut rem: &[u8]) -> Option<NodeId> {
-        let mut node = ROOT;
-        while !rem.is_empty() {
-            let child = self.find_child(node, rem)?;
-            let lbl = self.label_of(child);
-            if rem.len() >= lbl.len() {
-                if !rem.starts_with(lbl) {
-                    return None;
-                }
-                rem = &rem[lbl.len()..];
-                node = child;
-            } else {
-                if !lbl.starts_with(rem) {
-                    return None;
-                }
-                node = child;
-                break;
-            }
+    /// Return the matching node and the remainder of its edge when the
+    /// prefix ends inside a label. Both are borrowed without building a path.
+    fn descend_to_node(&self, mut rem: &[u8]) -> Option<(NodeId, &[u8])> {
+        if rem.is_empty() {
+            return (!self.is_empty()).then_some((ROOT, &[]));
         }
-        Some(node)
-    }
-
-    /// Like [`Self::descend_to_node`] but also returns the bytes from the
-    /// trie root to the landing node — needed by [`Self::subtrie`] which
-    /// exposes them as `common_prefix`.
-    fn descend_to_prefix(&self, mut rem: &[u8]) -> Option<(NodeId, Vec<u8>)> {
         let mut node = ROOT;
-        let mut path: Vec<u8> = Vec::with_capacity(rem.len());
-        while !rem.is_empty() {
-            let child = self.find_child(node, rem)?;
-            let lbl = self.label_of(child);
-            if rem.len() >= lbl.len() {
-                if !rem.starts_with(lbl) {
-                    return None;
-                }
-                path.extend_from_slice(lbl);
-                rem = &rem[lbl.len()..];
-                node = child;
-            } else {
-                if !lbl.starts_with(rem) {
-                    return None;
-                }
-                path.extend_from_slice(lbl);
-                node = child;
-                break;
+        loop {
+            node = self.find_child(node, rem)?;
+            let label = self.label_of(node);
+            if rem.len() <= label.len() {
+                return Some((node, label.strip_prefix(rem)?));
             }
+            rem = rem.strip_prefix(label)?;
         }
-        Some((node, path))
     }
 
     /// Iterator over all `(key, value)` pairs in alphabetical order.
@@ -778,10 +688,10 @@ impl<T> CommandTrie<T> {
     /// to ask multiple questions about the same prefix.
     #[must_use]
     pub fn subtrie<'a>(&'a self, prefix: &str) -> Option<SubTrie<'a, T>> {
-        let (mut node, mut path) = self.descend_to_prefix(prefix.as_bytes())?;
-        if self.value_of(node).is_none() && self.children_of(node).is_empty() {
-            return None;
-        }
+        let (mut node, tail) = self.descend_to_node(prefix.as_bytes())?;
+        let mut path = Vec::with_capacity(prefix.len() + tail.len());
+        path.extend_from_slice(prefix.as_bytes());
+        path.extend_from_slice(tail);
         // Extend the shared prefix through any unambiguous (single-child,
         // no-value) passthrough chain.
         loop {
@@ -818,7 +728,7 @@ impl<T> CommandTrie<T> {
     #[must_use]
     pub fn count_completions(&self, prefix: &str) -> usize {
         match self.descend_to_node(prefix.as_bytes()) {
-            Some(node) => count_values(self, node),
+            Some((node, _)) => count_values(self, node),
             None => 0,
         }
     }
@@ -827,50 +737,19 @@ impl<T> CommandTrie<T> {
     /// with `s`. Always `s.starts_with(prefix)`; may extend past `prefix`
     /// when only one branch is reachable. `None` if no entries match.
     ///
-    /// Allocates exactly one `String` (the returned value).
+    /// Reuses the matched prefix buffer as the returned `String`.
+    /// A miss does not allocate.
     #[must_use]
     pub fn completion_prefix(&self, prefix: &str) -> Option<String> {
-        let mut rem = prefix.as_bytes();
-        let mut node = ROOT;
-        let mut buf: Vec<u8> = Vec::with_capacity(rem.len());
-        // Inline descent so we collect bytes into a single buffer that becomes
-        // the returned String -- no intermediate `SubTrie` allocation.
-        while !rem.is_empty() {
-            let child = self.find_child(node, rem)?;
-            let lbl = self.label_of(child);
-            if rem.len() >= lbl.len() {
-                if !rem.starts_with(lbl) {
-                    return None;
-                }
-                buf.extend_from_slice(lbl);
-                rem = &rem[lbl.len()..];
-                node = child;
-            } else {
-                if !lbl.starts_with(rem) {
-                    return None;
-                }
-                buf.extend_from_slice(lbl);
-                node = child;
-                break;
-            }
-        }
-        if self.value_of(node).is_none() && self.children_of(node).is_empty() {
-            return None;
-        }
-        // Extend through unambiguous passthrough chains.
-        while self.value_of(node).is_none() && self.children_of(node).len() == 1 {
-            let child = self.children_of(node)[0];
-            buf.extend_from_slice(self.label_of(child));
-            node = child;
-        }
-        // SAFETY: `buf` is a concatenation of char-aligned edge labels, all valid UTF-8.
-        Some(unsafe { utf8_string_unchecked(buf) })
+        let sub = self.subtrie(prefix)?;
+        // SAFETY: `common_prefix` is a concatenation of char-aligned edge labels.
+        Some(unsafe { utf8_string_unchecked(sub.common_prefix) })
     }
 
     /// Visit every completion of `prefix` without allocating per match.
     pub fn for_each_completion(&self, prefix: &str, mut f: impl FnMut(&str, &T)) {
-        if let Some(sub) = self.subtrie(prefix) {
-            sub.for_each(&mut f);
+        if let Some(mut sub) = self.subtrie(prefix) {
+            for_each_descendants(self, sub.node, &mut sub.common_prefix, &mut f);
         }
     }
 }
@@ -997,15 +876,7 @@ impl<'a, T> SubTrie<'a, T> {
     /// Visit every entry in the view without allocating per match.
     pub fn for_each(&self, mut f: impl FnMut(&str, &T)) {
         let mut buf = self.common_prefix.clone();
-        // The starting node's label is already in `common_prefix`, so emit
-        // its value here and recurse into children directly.
-        if let Some(v) = self.trie.value_of(self.node) {
-            // SAFETY: `buf` clones `common_prefix`, all char-aligned UTF-8.
-            f(unsafe { utf8_str_unchecked(&buf) }, v);
-        }
-        for &child in self.trie.children_of(self.node) {
-            for_each_descendants(self.trie, child, &mut buf, &mut f);
-        }
+        for_each_descendants(self.trie, self.node, &mut buf, &mut f);
     }
 }
 
@@ -1042,50 +913,32 @@ impl<T> fmt::Debug for SubTrie<'_, T> {
 
 /// Iterator yielding `(key, value)` pairs from a [`CommandTrie`] or [`SubTrie`].
 ///
-/// Implements [`ExactSizeIterator`]: the remaining count is computed once at
-/// construction (one DFS over the starting subtrie) and decremented per item,
-/// so `collect::<Vec<_>>()` reserves the exact capacity up front.
+/// Implements [`ExactSizeIterator`]. Construction is constant time for the
+/// whole trie. A subtrie counts its entries once before iteration starts.
+/// Siblings are visited lazily, in order.
 pub struct Iter<'a, T> {
     trie: &'a CommandTrie<T>,
-    stack: Vec<Frame>,
+    stack: Vec<Frame<'a>>,
     path: Vec<u8>,
-    /// On the first call, emit the starting node's own value (if any).
-    /// Its label is already represented in `path`, so it can't be handled by
-    /// the normal `Frame::Enter` step.
+    /// The starting node's label is already represented in `path`.
     pending_root: Option<NodeId>,
     /// Exact number of `(key, value)` pairs still to be yielded.
     remaining: usize,
 }
 
-enum Frame {
-    /// Push the node's label onto `path`, then emit its value (if any), then
-    /// schedule its children.
-    Enter(NodeId),
-    /// Pop `usize` bytes from `path`. Width matches `FrozenNode::label_len`;
-    /// see the note there about the `u16` size cap.
-    Exit(u16),
+struct Frame<'a> {
+    siblings: &'a [NodeId],
+    prefix_len: usize,
 }
 
 impl<'a, T> Iter<'a, T> {
     fn new(trie: &'a CommandTrie<T>, root: NodeId, initial_path: Vec<u8>) -> Self {
-        let mut stack = Vec::new();
-        // Push children in reverse so the first child pops first → left-to-right.
-        let kids = trie.children_of(root);
-        for &child in kids.iter().rev() {
-            stack.push(Frame::Enter(child));
-        }
-        let pending_root = if trie.value_of(root).is_some() {
-            Some(root)
-        } else {
-            None
-        };
-        let remaining = count_values(trie, root);
         Self {
             trie,
-            stack,
+            stack: Vec::new(),
             path: initial_path,
-            pending_root,
-            remaining,
+            pending_root: Some(root),
+            remaining: count_values(trie, root),
         }
     }
 }
@@ -1094,38 +947,34 @@ impl<'a, T> Iterator for Iter<'a, T> {
     type Item = (String, &'a T);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(id) = self.pending_root.take() {
-            let v = self.trie.value_of(id).expect("pending_root has a value");
-            self.remaining -= 1;
-            // SAFETY: `path` holds the starting node's bytes, a char-aligned
-            // concatenation of edge labels — valid UTF-8.
-            return Some((unsafe { utf8_string_unchecked(self.path.clone()) }, v));
-        }
-        while let Some(frame) = self.stack.pop() {
-            match frame {
-                Frame::Exit(n) => {
-                    let new_len = self.path.len() - n as usize;
-                    self.path.truncate(new_len);
+        loop {
+            let node = if let Some(root) = self.pending_root.take() {
+                root
+            } else {
+                let frame = self.stack.last_mut()?;
+                let (&child, siblings) = frame.siblings.split_first()?;
+                self.path.truncate(frame.prefix_len);
+                if siblings.is_empty() {
+                    self.stack.pop();
+                } else {
+                    frame.siblings = siblings;
                 }
-                Frame::Enter(node) => {
-                    let lbl = self.trie.label_of(node);
-                    self.path.extend_from_slice(lbl);
-                    // SAFETY of cast: `lbl` came from `FrozenNode::label_len: u16`,
-                    // so its length always fits in `u16`.
-                    self.stack
-                        .push(Frame::Exit(u16::try_from(lbl.len()).unwrap()));
-                    for &child in self.trie.children_of(node).iter().rev() {
-                        self.stack.push(Frame::Enter(child));
-                    }
-                    if let Some(v) = self.trie.value_of(node) {
-                        self.remaining -= 1;
-                        // SAFETY: `path` is the concatenation of char-aligned edge labels — valid UTF-8.
-                        return Some((unsafe { utf8_string_unchecked(self.path.clone()) }, v));
-                    }
-                }
+                self.path.extend_from_slice(self.trie.label_of(child));
+                child
+            };
+            let children = self.trie.children_of(node);
+            if !children.is_empty() {
+                self.stack.push(Frame {
+                    siblings: children,
+                    prefix_len: self.path.len(),
+                });
+            }
+            if let Some(value) = self.trie.value_of(node) {
+                self.remaining -= 1;
+                // SAFETY: `path` is a concatenation of char-aligned edge labels.
+                return Some((unsafe { utf8_string_unchecked(self.path.clone()) }, value));
             }
         }
-        None
     }
 
     #[inline]
@@ -1161,24 +1010,33 @@ fn for_each_descendants<T>(
     buf: &mut Vec<u8>,
     f: &mut impl FnMut(&str, &T),
 ) {
-    let prev = buf.len();
-    buf.extend_from_slice(trie.label_of(node));
     if let Some(v) = trie.value_of(node) {
         // SAFETY: `buf` is the concatenation of char-aligned edge labels — valid UTF-8.
         f(unsafe { utf8_str_unchecked(buf) }, v);
     }
+    let prev = buf.len();
     for &child in trie.children_of(node) {
+        buf.extend_from_slice(trie.label_of(child));
         for_each_descendants(trie, child, buf, f);
+        buf.truncate(prev);
     }
-    buf.truncate(prev);
 }
 
+#[inline]
 fn count_values<T>(trie: &CommandTrie<T>, node: NodeId) -> usize {
-    let mut n = usize::from(trie.value_of(node).is_some());
-    for &child in trie.children_of(node) {
-        n += count_values(trie, child);
+    if node == ROOT {
+        trie.len()
+    } else {
+        count_subtree_values(trie, node)
     }
-    n
+}
+
+fn count_subtree_values<T>(trie: &CommandTrie<T>, node: NodeId) -> usize {
+    let mut count = usize::from(trie.value_of(node).is_some());
+    for &child in trie.children_of(node) {
+        count += count_subtree_values(trie, child);
+    }
+    count
 }
 
 // ============================================================
@@ -1512,8 +1370,54 @@ mod tests {
     // -------- Layout invariants --------
 
     #[test]
+    fn try_build_label_limit() {
+        let left = "a".repeat(32_768);
+        let mut right = "b".repeat(32_767);
+        let mut builder = CommandTrieBuilder::new();
+        builder.insert(&left, 1);
+        builder.insert(&right, 2);
+        let trie = builder.try_build().unwrap();
+        assert_eq!(trie.get(&right), Some(&2));
+        assert_eq!(trie.labels.len(), usize::from(u16::MAX));
+
+        right.push('b');
+        for extra in ["", "0", "z"] {
+            let mut builder = CommandTrieBuilder::new();
+            builder.insert(&left, 1);
+            builder.insert(&right, 2);
+            builder.insert(extra, 3);
+            assert_eq!(
+                builder.try_build().unwrap_err(),
+                BuildError::TooManyLabelBytes
+            );
+        }
+    }
+
+    #[test]
+    fn try_build_node_limit_includes_root() {
+        let mut builder = CommandTrieBuilder::new();
+        for number in 0..(1 << 15) {
+            builder.insert(&format!("{number:015b}"), ());
+        }
+        let trie = builder.clone().try_build().unwrap();
+        assert_eq!(trie.nodes.len(), usize::from(u16::MAX));
+        assert!(trie.contains("111111111111111"));
+
+        builder.insert("2", ());
+        assert_eq!(builder.try_build().unwrap_err(), BuildError::TooManyNodes);
+    }
+
+    #[test]
+    #[should_panic(expected = "command-trie size exceeds u16::MAX")]
+    fn build_rejects_oversized_label() {
+        let mut builder = CommandTrieBuilder::new();
+        builder.insert(&"a".repeat(65_536), ());
+        builder.build();
+    }
+
+    #[test]
     fn build_packs_into_four_allocations() {
-        let t = build_from([
+        let entries = [
             ("add", 0),
             ("alias", 1),
             ("branch", 2),
@@ -1524,39 +1428,24 @@ mod tests {
             ("commit", 7),
             ("command", 8),
             ("config", 9),
-        ]);
-        // Sanity: round-trip all keys.
-        for (i, k) in [
-            "add",
-            "alias",
-            "branch",
-            "checkout",
-            "cherry-pick",
-            "clean",
-            "clone",
-            "commit",
-            "command",
-            "config",
-        ]
-        .iter()
-        .enumerate()
-        {
-            assert_eq!(t.get(k), Some(&(i as i32)));
+            ("è", 10),
+            ("é", 11),
+        ];
+        let trie = build_from(entries);
+        for (key, value) in entries {
+            assert_eq!(trie.get(key), Some(&value));
         }
         // `child_first_bytes` is parallel to `children` and reflects the
         // first byte of each child's label.
-        assert_eq!(t.child_first_bytes.len(), t.children.len());
-        for (i, &child) in t.children.iter().enumerate() {
-            let lbl0 = t.label_of(child)[0];
-            assert_eq!(t.child_first_bytes[i], lbl0);
+        assert_eq!(trie.child_first_bytes.len(), trie.children.len());
+        for (index, &child) in trie.children.iter().enumerate() {
+            assert_eq!(trie.child_first_bytes[index], trie.label_of(child)[0]);
         }
-        // Children of any node form a contiguous, sorted-by-first-byte slice.
-        for id in 0..t.nodes.len() as NodeId {
-            let kids = t.children_of(id);
-            for w in kids.windows(2) {
-                let a = t.label_of(w[0])[0];
-                let b = t.label_of(w[1])[0];
-                assert!(a < b, "siblings not sorted at node {id}: {a} >= {b}");
+        for id in 0..trie.nodes.len() as NodeId {
+            for pair in trie.children_of(id).windows(2) {
+                let left = leading_char(trie.label_of(pair[0]));
+                let right = leading_char(trie.label_of(pair[1]));
+                assert!(left < right, "siblings not sorted at node {id}");
             }
         }
     }
@@ -1646,11 +1535,7 @@ mod tests {
 
     #[test]
     fn insert_32k_entries_no_panic() {
-        // Design constraint: the frozen trie's `u16`-indexed slabs cap the
-        // worst-case node count at `u16::MAX = 65,535`, which corresponds to
-        // roughly `32,767` entries (worst case: `2N + 1` nodes per `N` entries).
-        //
-        // Build a dense corpus at that size using realistic command-name-style
+        // Build a dense corpus with shared prefixes using command-name-style
         // keys (think `print -rl -- ${(k)commands}` on a busy `$PATH`): a few
         // dozen tool prefixes, a vocabulary of subcommand stems, then a
         // numeric suffix to fan out to the target count. Average key length
@@ -1678,7 +1563,7 @@ mod tests {
         // 12 prefixes × 20 stems × 134 buckets = 32,160 unique keys.
         const BUCKETS: u32 = 134;
         const N: u32 = PREFIXES.len() as u32 * STEMS.len() as u32 * BUCKETS;
-        const _: () = assert!(N >= 32_000, "test corpus must hit the documented ~32k cap");
+        const _: () = assert!(N >= 32_000, "test corpus must contain at least 32k keys");
 
         fn key(n: u32, buf: &mut String) {
             use core::fmt::Write;
@@ -1769,10 +1654,11 @@ mod tests {
 
         let keys = [
             "", "a", "ab", "abc", "abd", "abcd", "abce", "b", "ba", "bar", "baz", "c", "co", "com",
-            "comm", "command", "commit", "config", "x", "xy", "xyz",
+            "comm", "command", "commit", "config", "x", "xy", "xyz", "è", "é", "été", "étude",
+            "中", "中文",
         ];
         let probe_prefixes = [
-            "", "a", "ab", "abc", "abz", "b", "c", "comm", "com", "x", "z",
+            "", "a", "ab", "abc", "abz", "b", "c", "comm", "com", "x", "z", "é", "ét", "ê", "中",
         ];
 
         let mut builder: CommandTrieBuilder<i32> = CommandTrieBuilder::new();
@@ -1805,16 +1691,20 @@ mod tests {
             }
 
             for pfx in &probe_prefixes {
-                let mut from_trie: Vec<String> =
+                let from_trie: Vec<String> =
                     trie.completions(pfx).into_iter().map(|(k, _)| k).collect();
-                from_trie.sort();
-                let mut from_model: Vec<String> = model
+                let from_model: Vec<String> = model
                     .keys()
                     .filter(|k| k.starts_with(pfx))
                     .cloned()
                     .collect();
-                from_model.sort();
                 assert_eq!(from_trie, from_model, "completions({pfx:?}) at op {op}");
+                let mut visited = Vec::new();
+                trie.for_each_completion(pfx, |key, _| visited.push(key.to_string()));
+                assert_eq!(
+                    visited, from_model,
+                    "for_each_completion({pfx:?}) at op {op}"
+                );
 
                 assert_eq!(
                     trie.count_completions(pfx),
@@ -1822,14 +1712,24 @@ mod tests {
                     "count_completions({pfx:?}) at op {op}"
                 );
 
-                if let Some(cp) = trie.completion_prefix(pfx) {
-                    assert!(cp.starts_with(pfx));
-                    for k in &from_model {
-                        assert!(k.starts_with(&cp));
-                    }
-                } else {
-                    assert!(from_model.is_empty());
-                }
+                let expected = from_model.first().map(|first| {
+                    first
+                        .chars()
+                        .zip(from_model.last().unwrap().chars())
+                        .take_while(|(left, right)| left == right)
+                        .map(|(common, _)| common)
+                        .collect::<String>()
+                });
+                assert_eq!(trie.contains_prefix(pfx), expected.is_some());
+                assert_eq!(
+                    trie.completion_prefix(pfx),
+                    expected,
+                    "prefix {pfx:?} at op {op}"
+                );
+                assert_eq!(
+                    trie.subtrie(pfx).as_ref().map(SubTrie::common_prefix),
+                    expected.as_deref()
+                );
             }
 
             let from_trie: Vec<(String, i32)> = trie.iter().map(|(k, v)| (k, *v)).collect();
@@ -1847,7 +1747,7 @@ mod tests {
     // (codepoints whose first byte is unique among siblings) and the
     // harder case where two siblings share a leading byte (e.g. `'é'` and
     // `'ê'`, both starting with `0xC3`), which exercises the
-    // equal-byte-run walk in `find_child`.
+    // full-character binary search in `find_child`.
     // ---------------------------------------------------------------------
 
     #[test]
@@ -1873,8 +1773,7 @@ mod tests {
     #[test]
     fn utf8_shared_first_byte_siblings() {
         // 'é' = C3 A9, 'ê' = C3 AA, 'è' = C3 A8 — all share leading byte
-        // 0xC3, so the frozen find_child must walk the equal-byte run
-        // rather than trust binary_search alone.
+        // 0xC3, so the frozen search must distinguish the full characters.
         let t = build_from([("éa", 1), ("êb", 2), ("èc", 3), ("ad", 4)]);
         assert_eq!(t.get("éa"), Some(&1));
         assert_eq!(t.get("êb"), Some(&2));
@@ -1885,6 +1784,22 @@ mod tests {
         assert!(t.contains_prefix("é"));
         assert!(t.contains_prefix("ê"));
         assert!(!t.contains_prefix("ë"));
+    }
+
+    #[test]
+    fn utf8_wide_shared_first_byte() {
+        let mut builder = CommandTrieBuilder::new();
+        for code in (0x5000..0x6000).step_by(2) {
+            let prefix = char::from_u32(code).unwrap();
+            builder.insert(&format!("{prefix}-cmd"), code);
+        }
+        let trie = builder.build();
+        for code in 0x5000..0x6000 {
+            let prefix = char::from_u32(code).unwrap().to_string();
+            let expected = (code % 2 == 0).then_some(code);
+            assert_eq!(trie.get(&format!("{prefix}-cmd")).copied(), expected);
+            assert_eq!(trie.contains_prefix(&prefix), expected.is_some());
+        }
     }
 
     #[test]
@@ -1979,7 +1894,7 @@ mod tests {
 
     #[test]
     fn utf8_three_byte_char_paths() {
-        // '中' = E4 B8 AD — exercises the 3-byte arm of `utf8_char_len`
+        // '中' = E4 B8 AD — exercises the 3-byte arm of `leading_char`
         // through both the builder cold path and the frozen multi-byte
         // lookup path.
         let mut b = CommandTrieBuilder::new();

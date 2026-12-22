@@ -5,9 +5,10 @@ matching. Designed for the build-once / query-many lifecycle of a line
 editor or REPL dispatcher.
 
 - No dependencies. `#![no_std]` (depends only on `alloc`). `Send + Sync`.
-- Frozen trie uses at most four heap allocations for its structure (nodes, label
-  bytes, child-id lists, and a parallel one-byte-per-edge index for the
-  lookup hot path) for cache-friendly traversal.
+- The frozen trie uses at most three heap allocations for its structure:
+  nodes, label bytes, and a one-byte-per-edge index for ASCII lookup.
+  Siblings are contiguous, so a parent needs only the first child ID and
+  the child count.
 - Compact `u16` indices support up to 65,535 nodes and 65,535 bytes of
   edge labels after prefix sharing.
 - Lookups are non-allocating; only methods that materialize keys allocate.
@@ -164,7 +165,7 @@ and [`examples/command_dispatch.rs`](https://github.com/ogital-net/command-trie/
 
 ## Performance vs `radix_trie`
 
-Measured on a 64-entry git-style command corpus (Apple Silicon, release,
+Measured on a 64-entry git-style command corpus with `u64` values (Apple Silicon, release,
 Criterion 0.5.1, 50 samples with one second each for warm-up and measurement).
 Benchmark source:
 [`benches/comparison.rs`](https://github.com/ogital-net/command-trie/blob/main/benches/comparison.rs).
@@ -173,11 +174,11 @@ Lookups and prefix queries are several times faster than `radix_trie`:
 
 | operation                          | command-trie | `radix_trie` |
 |------------------------------------|-------------:|-------------:|
-| `get` (short hit, `"rm"`)          |      6.0 ns  |     24.1 ns  |
-| `get` (long hit, `"verify-commit"`)|      8.4 ns  |     49.5 ns  |
-| `get` (miss)                       |      2.3 ns  |     19.7 ns  |
-| `count_completions("co")`          |     10.6 ns  |    113.2 ns  |
-| `count_completions("r")`           |     21.9 ns  |    329.8 ns  |
+| `get` (short hit, `"rm"`)          |      6.5 ns  |     24.1 ns  |
+| `get` (long hit, `"verify-commit"`)|      9.7 ns  |     45.4 ns  |
+| `get` (miss)                       |      2.3 ns  |     20.0 ns  |
+| `count_completions("co")`          |      9.4 ns  |    113.7 ns  |
+| `count_completions("r")`           |     12.8 ns  |    326.7 ns  |
 
 For lookup and first-result latency on wide Unicode branches, run
 `cargo bench --bench lookup -- wide_unicode`.
@@ -185,19 +186,19 @@ For lookup and first-result latency on wide Unicode branches, run
 Heap footprint (measured with `dhat`, see
 [`examples/alloc_profile.rs`](https://github.com/ogital-net/command-trie/blob/main/examples/alloc_profile.rs)):
 
-| library          | resident heap | allocations |
-|------------------|--------------:|------------:|
-| **command-trie** |    **2.7 KB**|       **4** |
-| `radix_trie`     |     25.2 KB  |        166  |
+| library          | resident heap | live allocations |
+|------------------|--------------:|-----------------:|
+| **command-trie** |   **2,550 B** |            **3** |
+| `radix_trie`     |      25,200 B |              166 |
 
-The four allocations are the four frozen slabs; `radix_trie` does one
-heap allocation per node. At ~2.9× the raw key+value payload, the frozen
-trie is close to the floor for a non-compressing trie.
+The 64-command trie uses 89 nodes (2,136 bytes including inline values),
+326 label bytes and 88 first bytes. An ASCII lookup searches the first
+bytes of a sibling group and adds the matching position to the first
+child ID. No separate array of child IDs is needed.
 
-At scale, the `u16`-indexed slabs keep the per-entry cost low: a corpus of
-~32,000 realistic command-style keys (avg ~16 bytes, `u32` values) lands at
-~711 KB resident — about 1.16× the raw key+value payload — still in four
-allocations.
+The larger `cap_32k` corpus (32,160 commands with shared prefixes and `u32`
+values) uses 654,995 bytes after freezing, about 640 KiB in three allocations.
+These figures exclude temporary storage used during construction.
 
 This crate trades flexibility for these wins: the trie is immutable
 after `build()` and the public API is read-mostly.
